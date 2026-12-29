@@ -11,12 +11,14 @@
 <p align="center">
   <a href="https://github.com/popeye0013/Stickly/releases/latest">
     <img src="https://img.shields.io/github/v/release/popeye0013/Stickly?style=for-the-badge&label=latest" alt="Latest release" />
-  </a>
+     </a>
+    <a href="https://github.com/popeye0013/Meoify/releases">
+    <img src="https://img.shields.io/github/downloads/popeye0013/Stickly/total?style=for-the-badge&color=FF4D67&labelColor=2A2A32" alt="Total downloads" />
+  <img src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?style=for-the-badge" alt="Android 8.0+" />
+</a>
   <a href="https://github.com/popeye0013/Stickly/releases/download/v1.0/Stickly-v1.0.apk">
     <img src="https://img.shields.io/badge/Download-APK-6750A4?style=for-the-badge" alt="Download APK" />
   </a>
-  <img src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?style=for-the-badge" alt="Android 8.0+" />
-</p>
 
 ## About
 
