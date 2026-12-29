@@ -1,5 +1,7 @@
 package com.stickly.app.ui
 
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.Image
@@ -25,6 +27,7 @@ import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.LocalCafe
 import androidx.compose.material.icons.filled.MenuBook
@@ -51,6 +54,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -79,6 +83,11 @@ import com.stickly.app.util.openUrl
 fun SettingsScreen(state: UiState, viewModel: MainViewModel) {
     val context = LocalContext.current
     var token by remember { mutableStateOf(state.tokenInput) }
+    LaunchedEffect(state.tokenInput) {
+        if (state.tokenInput != token && token.isEmpty()) {
+            token = state.tokenInput
+        }
+    }
     var showTutorial by remember { mutableStateOf(false) }
 
     Scaffold(
@@ -108,10 +117,13 @@ fun SettingsScreen(state: UiState, viewModel: MainViewModel) {
             SectionLabel("Telegram")
             TelegramCard(
                 token = token,
-                onTokenChange = { token = it },
+                onTokenChange = { input ->
+                    token = input.replace(Regex("\\s+"), "")
+                },
                 saved = state.tokenSaved && token == state.tokenInput,
-                onSave = { viewModel.setToken(token) },
+                onSave = { viewModel.setToken(token.trim()) },
                 onTutorial = { showTutorial = true },
+                onEmptyClipboard = { viewModel.showHint("Clipboard is empty") },
             )
 
             SectionLabel("Appearance")
@@ -188,7 +200,9 @@ private fun TelegramCard(
     saved: Boolean,
     onSave: () -> Unit,
     onTutorial: () -> Unit,
+    onEmptyClipboard: () -> Unit,
 ) {
+    val context = LocalContext.current
     Surface(
         shape = RoundedCornerShape(28.dp),
         color = MaterialTheme.colorScheme.surfaceContainer,
@@ -208,6 +222,30 @@ private fun TelegramCard(
                 label = { Text("Bot token") },
                 placeholder = { Text("123456:ABC-def...") },
                 singleLine = true,
+                trailingIcon = {
+                    IconButton(
+                        onClick = {
+                            val clip = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            val pasted = clip?.primaryClip
+                                ?.takeIf { it.itemCount > 0 }
+                                ?.getItemAt(0)
+                                ?.coerceToText(context)
+                                ?.toString()
+                                ?.replace(Regex("\\s+"), "")
+                                .orEmpty()
+                            if (pasted.isNotEmpty()) {
+                                onTokenChange(pasted)
+                            } else {
+                                onEmptyClipboard()
+                            }
+                        },
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.ContentPaste,
+                            contentDescription = "Paste bot token",
+                        )
+                    }
+                },
             )
             Spacer(Modifier.height(14.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
