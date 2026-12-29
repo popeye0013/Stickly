@@ -26,6 +26,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.LocalCafe
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Refresh
@@ -141,7 +142,7 @@ fun SettingsScreen(state: UiState, viewModel: MainViewModel) {
                 },
             )
 
-            SectionLabel("Developer")
+            SectionLabel("Behind the Code")
             DeveloperCard { url ->
                 if (!context.openUrl(url)) viewModel.showHint("No browser found to open that link")
             }
@@ -504,6 +505,13 @@ private fun DeveloperCard(onOpen: (String) -> Unit) {
                 brandColor = Color(0xFF229ED9),
                 onClick = { onOpen(DeveloperInfo.TELEGRAM_URL) },
             )
+            DeveloperLinkRow(
+                label = "Buy me a chai",
+                value = "buymeachaii.pages.dev",
+                iconVector = Icons.Filled.LocalCafe,
+                brandColor = Color(0xFFC87941),
+                onClick = { onOpen(DeveloperInfo.BUY_ME_A_CHAI_URL) },
+            )
         }
     }
 }
@@ -623,9 +631,10 @@ private fun SettingsActionRow(
 private fun DeveloperLinkRow(
     label: String,
     value: String,
-    iconRes: Int,
     brandColor: Color,
     onClick: () -> Unit,
+    iconRes: Int? = null,
+    iconVector: ImageVector? = null,
 ) {
     Row(
         modifier = Modifier
@@ -642,12 +651,21 @@ private fun DeveloperLinkRow(
                 .background(brandColor),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(
-                painter = painterResource(iconRes),
-                contentDescription = null,
-                tint = Color.White,
-                modifier = Modifier.size(20.dp),
-            )
+            if (iconVector != null) {
+                Icon(
+                    imageVector = iconVector,
+                    contentDescription = null,
+                    tint = Color.White,
+                    modifier = Modifier.size(20.dp),
+                )
+            } else if (iconRes != null) {
+                Icon(
+                    painter = painterResource(iconRes),
+                    contentDescription = null,
+                    tint = Color.White,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
         }
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {

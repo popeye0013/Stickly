@@ -192,118 +192,134 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
                 val app = getApplication<Application>()
 
-                // WhatsApp forbids mixed packs, so decide once for the whole set. Static
-                // stickers in an animated set are converted in parallel with the rest.
+                // WhatsApp forbids mixed packs, so decide once for the whole set.
+                // Downloads run with higher concurrency while native WebP encoding stays
+                // bounded so it doesn't thrash CPU/memory or fail under heavy contention.
                 val animatedSet = allStickers.any { it.isAnimated || it.isVideo }
-                val permits = (Runtime.getRuntime().availableProcessors() * 2).coerceIn(4, 6)
-                val limit = Semaphore(permits)
+                val downloadLimit = Semaphore(8)
+                // Serialize native WebPAnimEncoder calls to avoid JNI memory/buffer corruption.
+                val encodeLimit = Semaphore(1)
                 val completed = AtomicInteger(0)
                 val prepared: List<PreparedSticker> = coroutineScope {
                     allStickers.mapIndexed { index, sticker ->
                         async(Dispatchers.IO) {
-                            limit.withPermit {
-                                currentCoroutineContext().ensureActive()
+                            currentCoroutineContext().ensureActive()
 
-                                val emoji = sticker.emoji?.takeIf { it.isNotBlank() } ?: "😀"
-                                var animatedSource = sticker.isAnimated || sticker.isVideo
-                                var sourceBytesForApp: ByteArray? = null
-                                var sourceExtForApp: String? = null
-                                val bytes = try {
+                            val emoji = sticker.emoji?.takeIf { it.isNotBlank() } ?: "😀"
+                            var animatedSource = sticker.isAnimated || sticker.isVideo
+                            var sourceBytesForApp: ByteArray? = null
+                            var sourceExtForApp: String? = null
+                            val bytes = try {
+                                val sourceBytes = downloadLimit.withPermit {
                                     val filePath = TelegramClient.getFile(token, sticker.fileId)
                                         ?: throw IllegalArgumentException("No file path returned")
-                                    val sourceBytes = TelegramClient.downloadFile(token, filePath)
+                                    TelegramClient.downloadFile(token, filePath)
+                                }
 
-                                    // Detect PNG/WebP/TGS/WebM from the bytes themselves.
-                                    val format = StickerProcessor.detectSourceFormat(sourceBytes)
-                                    val tgsSource = sticker.isAnimated ||
-                                        format == StickerProcessor.SourceFormat.TGS
-                                    val videoSource = sticker.isVideo ||
-                                        format == StickerProcessor.SourceFormat.VIDEO
-                                    animatedSource = tgsSource || videoSource
+                                // Detect PNG/WebP/TGS/WebM from the bytes themselves.
+                                val format = StickerProcessor.detectSourceFormat(sourceBytes)
+                                val tgsSource = sticker.isAnimated ||
+                                    format == StickerProcessor.SourceFormat.TGS
+                                val videoSource = sticker.isVideo ||
+                                    format == StickerProcessor.SourceFormat.VIDEO
+                                animatedSource = tgsSource || videoSource
 
-                                    // Keep animated sources so Stickly can play TGS/WebM stickers in-app.
-                                    sourceBytesForApp = sourceBytes.takeIf { animatedSource }
-                                    sourceExtForApp = when {
-                                        tgsSource -> "tgs"
-                                        videoSource -> "webm"
-                                        else -> null
+                                // Keep animated sources so Stickly can play TGS/WebM stickers in-app.
+                                sourceBytesForApp = sourceBytes.takeIf { animatedSource }
+                                sourceExtForApp = when {
+                                    tgsSource -> "tgs"
+                                    videoSource -> "webm"
+                                    else -> null
+                                }
+
+                                when {
+                                    // Fast path: static Telegram WebP stickers that already meet
+                                    // WhatsApp's 512x512 <= 100 KB spec need zero re-encoding.
+                                    !tgsSource && !videoSource && !animatedSet &&
+                                        StickerProcessor.isValidStaticWebp(sourceBytes) -> sourceBytes
+
+                                    tgsSource -> encodeLimit.withPermit {
+                                        val temp = File.createTempFile(
+                                            "stickly_tgs_",
+                                            ".webp",
+                                            app.cacheDir,
+                                        )
+                                        try {
+                                            StickerProcessor.encodeAnimatedTgs(app, sourceBytes, temp)
+                                                ?: StickerProcessor.encodeAnimatedStatic(
+                                                    app,
+                                                    StickerProcessor.decodeTgs(sourceBytes),
+                                                    temp,
+                                                )
+                                                ?: StickerProcessor.animatedFallback(app, emoji)
+                                        } finally {
+                                            temp.delete()
+                                        }
                                     }
 
-                                    when {
-                                        tgsSource -> {
-                                            val temp = File.createTempFile(
-                                                "stickly_tgs_",
-                                                ".webp",
+                                    videoSource -> encodeLimit.withPermit {
+                                        val temp = File.createTempFile(
+                                            "stickly_video_sticker_",
+                                            ".webp",
+                                            app.cacheDir,
+                                        )
+                                        try {
+                                            StickerProcessor.encodeAnimatedVideo(
+                                                app,
+                                                sourceBytes,
                                                 app.cacheDir,
-                                            )
-                                            try {
-                                                StickerProcessor.encodeAnimatedTgs(app, sourceBytes, temp)
-                                                    ?: StickerProcessor.animatedFallback(app, emoji)
-                                            } finally {
-                                                temp.delete()
-                                            }
+                                                temp,
+                                            ) ?: StickerProcessor.encodeAnimatedStatic(
+                                                app,
+                                                StickerProcessor.decodeVideoFirstFrame(sourceBytes, app.cacheDir),
+                                                temp,
+                                            ) ?: StickerProcessor.animatedFallback(app, emoji)
+                                        } finally {
+                                            temp.delete()
                                         }
+                                    }
 
-                                        videoSource -> {
-                                            val temp = File.createTempFile(
-                                                "stickly_video_sticker_",
-                                                ".webp",
-                                                app.cacheDir,
-                                            )
-                                            try {
-                                                StickerProcessor.encodeAnimatedVideo(
-                                                    app,
-                                                    sourceBytes,
-                                                    app.cacheDir,
-                                                    temp,
-                                                ) ?: StickerProcessor.animatedFallback(app, emoji)
-                                            } finally {
-                                                temp.delete()
-                                            }
+                                    animatedSet -> encodeLimit.withPermit {
+                                        val temp = File.createTempFile(
+                                            "stickly_static_to_anim_",
+                                            ".webp",
+                                            app.cacheDir,
+                                        )
+                                        try {
+                                            val decoded = StickerProcessor.decodeStatic(sourceBytes)
+                                            StickerProcessor.encodeAnimatedStatic(app, decoded, temp)
+                                                ?: StickerProcessor.animatedFallback(app, emoji)
+                                        } finally {
+                                            temp.delete()
                                         }
+                                    }
 
-                                        animatedSet -> {
-                                            val temp = File.createTempFile(
-                                                "stickly_static_to_anim_",
-                                                ".webp",
-                                                app.cacheDir,
-                                            )
-                                            try {
-                                                StickerProcessor.encodeAnimatedStatic(
-                                                    app,
-                                                    StickerProcessor.decodeStatic(sourceBytes),
-                                                    temp,
-                                                ) ?: StickerProcessor.animatedFallback(app, emoji)
-                                            } finally {
-                                                temp.delete()
-                                            }
-                                        }
-
-                                        else -> StickerProcessor.encodeWhatsAppSticker(
+                                    else -> encodeLimit.withPermit {
+                                        StickerProcessor.encodeWhatsAppSticker(
                                             StickerProcessor.fitToSticker(
                                                 StickerProcessor.decodeStatic(sourceBytes),
                                             ),
                                         ) ?: StickerProcessor.staticFallback(emoji)
                                     }
-                                } catch (e: CancellationException) {
-                                    throw e
-                                } catch (e: Exception) {
-                                    sourceBytesForApp = null
-                                    sourceExtForApp = null
-                                    if (animatedSet || animatedSource) StickerProcessor.animatedFallback(app, emoji) else StickerProcessor.staticFallback(emoji)
                                 }
-
-                                val result = PreparedSticker(
-                                    emoji = emoji,
-                                    bytes = bytes,
-                                    animatedOutput = animatedSet || animatedSource,
-                                    animatedSource = animatedSource,
-                                    sourceBytes = sourceBytesForApp,
-                                    sourceExt = sourceExtForApp,
-                                )
-                                progress("Importing stickers", completed.incrementAndGet(), allStickers.size)
-                                index to result
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                sourceBytesForApp = null
+                                sourceExtForApp = null
+                                if (animatedSet || animatedSource) StickerProcessor.animatedFallback(app, emoji) else StickerProcessor.staticFallback(emoji)
                             }
+
+                            val result = PreparedSticker(
+                                emoji = emoji,
+                                bytes = bytes,
+                                animatedOutput = animatedSet || animatedSource,
+                                animatedSource = animatedSource,
+                                sourceBytes = sourceBytesForApp,
+                                sourceExt = sourceExtForApp,
+                            )
+                            progress("Importing stickers", completed.incrementAndGet(), allStickers.size)
+                            index to result
                         }
                     }.awaitAll()
                         .sortedBy { it.first }

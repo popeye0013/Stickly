@@ -9,8 +9,9 @@ object DeveloperInfo {
     const val REPO_URL = "https://github.com/popeye0013/Stickly"
     const val RELEASES_URL = "https://github.com/popeye0013/Stickly/releases"
     const val TELEGRAM_URL = "https://t.me/popeye0013"
+    const val BUY_ME_A_CHAI_URL = "https://buymeachaii.pages.dev"
 
-    const val UPI_ID = "slalakash123@oksbi"
+    const val UPI_ID = "paytmqr9whlurzpmu@paytm"
     const val PAYEE_NAME = "Akash"
     const val UPI_NOTE = "Support Stickly"
 }

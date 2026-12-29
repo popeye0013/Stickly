@@ -49,30 +49,25 @@ The token stays on your device and is only sent to `api.telegram.org`.
 
 ## Features
 
-- Imports every sticker in a Telegram pack.
-- Converts PNG/WebP, gzipped `TGS` and WebM sources into WhatsApp-ready WebP.
-- Makes static packs under 100 KB per sticker and animated packs under 500 KB per sticker.
-- Splits large packs into balanced WhatsApp packs of 3–30 stickers.
+- **Fast parallel imports** with automatic retries and smart pass-through reuse for already-valid static WebP stickers.
+- **Reliable sticker conversion** for PNG/WebP, gzipped `TGS`, and WebM sources into WhatsApp-ready WebP without losing stickers to unnecessary emoji fallbacks.
+- Keeps static packs under **100 KB** per sticker and animated packs under **500 KB** per sticker.
+- **Auto-splits** large sets into balanced WhatsApp-ready packs of 3–30 stickers.
+- **Animated Get Started experience** powered by Material 3 Expressive motion.
 - Shows an **Added to WhatsApp** badge after a pack is added.
-- Lets you tap a sticker to view it and long-press up to 25 stickers to build a new pack.
-- Uses Material 3 Expressive with System, Light and Dark themes.
-- Provides a **Guide** in Settings for creating a Telegram bot token.
-- Uses in-app hints instead of toasts or snackbars.
+- Tap any sticker to preview it full screen, or long-press up to **25 stickers** to build a custom pack.
+- Export any pack as a **ZIP** archive directly from the pack screen.
+- Supports **System, Light, and Dark** themes with optional **Material You** dynamic colors.
+- Includes a step-by-step **Guide** in Settings for creating a Telegram bot token via [@BotFather](https://t.me/BotFather).
+- Persistent in-app hints instead of transient toasts or snackbars.
+- **Support options** including UPI and [Buy me a chai](https://buymeachaii.pages.dev).
 
 ## How it works
 
-1. Open **Settings → Telegram** and save your bot token. The **Guide** button shows how to create one with [@BotFather](https://t.me/BotFather).
+1. Open **Settings → Telegram** and save your bot token. Tap **Guide** for step-by-step instructions using [@BotFather](https://t.me/BotFather).
 2. On **Home**, paste a pack link such as `t.me/addstickers/DonutTheDog` and tap **Import pack**.
 3. Enter a pack name. WhatsApp always shows **Stickly** as the publisher.
 4. Open the imported pack and tap **Add to WhatsApp**, then confirm the preview in WhatsApp.
-
-## Download
-
-Download [`Stickly-v1.0.apk`](https://github.com/popeye0013/Stickly/releases/download/v1.0/Stickly-v1.0.apk) from the [v1.0 release](https://github.com/popeye0013/Stickly/releases/tag/v1.0).
-
-```text
-SHA-256: 01ce672fbd4130eab369f0d4a1957839a3cd49263729920bf60652d47359659b
-```
 
 ## Build
 
@@ -89,6 +84,13 @@ The output APK is written to:
 ```text
 app/build/outputs/apk/release/app-release.apk
 ```
+
+## Support
+
+Stickly is free, open source, and has no ads or tracking. If you enjoy using it, you can support development via:
+
+- [Buy me a chai](https://buymeachaii.pages.dev)
+- UPI: `paytmqr9whlurzpmu@paytm`
 
 ## FAQ
 
@@ -129,6 +131,6 @@ No. Stickly is an independent, unofficial project. Trademarks and sticker conten
 
 ## License
 
-GPL-3.0. See [LICENSE](LICENSE).
+MIT License. See [LICENSE](LICENSE).
 
 Stickly is an unofficial project and is not affiliated with Telegram or WhatsApp.

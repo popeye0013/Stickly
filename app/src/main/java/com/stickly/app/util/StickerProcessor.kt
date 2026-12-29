@@ -61,12 +61,29 @@ object StickerProcessor {
         else -> SourceFormat.STATIC
     }
 
+    /**
+     * Checks if [bytes] is already a valid WhatsApp static sticker (512x512 non-animated
+     * WebP under 100 KB) so we can reuse it immediately without slow re-encoding.
+     */
+    fun isValidStaticWebp(bytes: ByteArray): Boolean {
+        if (bytes.size > MAX_STICKER_BYTES || bytes.size < 12) return false
+        if (ascii(bytes, 0, 4) != "RIFF" || ascii(bytes, 8, 4) != "WEBP") return false
+        if (hasAnimatedWebpFrames(bytes)) return false
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        return opts.outWidth == STICKER_SIZE && opts.outHeight == STICKER_SIZE
+    }
+
     fun decodeStatic(bytes: ByteArray): Bitmap {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            return ImageDecoder.decodeBitmap(
-                ImageDecoder.createSource(ByteBuffer.wrap(bytes)),
-            ) { decoder, _, _ ->
-                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            try {
+                return ImageDecoder.decodeBitmap(
+                    ImageDecoder.createSource(ByteBuffer.wrap(bytes)),
+                ) { decoder, _, _ ->
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                }
+            } catch (_: Exception) {
+                // Fall through to BitmapFactory for edge-case WebP/PNG streams.
             }
         }
         @Suppress("DEPRECATION")
@@ -86,27 +103,34 @@ object StickerProcessor {
     /** Renders the first visible frame for tray icons and static fallbacks. */
     fun decodeTgs(bytes: ByteArray): Bitmap = decodeTgsFrames(bytes, 1).first()
 
-    fun decodeTgsFrames(bytes: ByteArray, frameCount: Int = 12): List<Bitmap> {
+    fun decodeTgsFrames(bytes: ByteArray, frameCount: Int = 8): List<Bitmap> {
         val composition = loadTgs(bytes)
         val drawable = LottieDrawable().apply {
             setComposition(composition)
             repeatCount = 0
             setBounds(0, 0, STICKER_SIZE, STICKER_SIZE)
         }
-        return (0 until frameCount.coerceAtLeast(2)).map { index ->
-            // Start slightly into the animation so the first frame is complete.
-            drawable.progress = (index + 1).toFloat() / (frameCount + 1)
-            val bitmap = Bitmap.createBitmap(STICKER_SIZE, STICKER_SIZE, Bitmap.Config.ARGB_8888)
-            drawable.draw(Canvas(bitmap))
-            bitmap
+        val count = frameCount.coerceAtLeast(1)
+        val frames = ArrayList<Bitmap>(count)
+        for (index in 0 until count) {
+            try {
+                // Start slightly into the animation so the first frame is complete.
+                drawable.progress = (index + 1).toFloat() / (count + 1)
+                val bitmap = Bitmap.createBitmap(STICKER_SIZE, STICKER_SIZE, Bitmap.Config.ARGB_8888)
+                drawable.draw(Canvas(bitmap))
+                frames.add(bitmap)
+            } catch (_: Exception) {
+                // Keep whatever frames rendered cleanly instead of discarding the whole sticker.
+            }
         }
+        return frames.ifEmpty { throw IllegalArgumentException("Could not render animated sticker") }
     }
 
     /** Video stickers are WEBM; sample frames across the clip. */
     fun decodeVideoFirstFrame(bytes: ByteArray, cacheDir: File): Bitmap =
         decodeVideoFrames(bytes, cacheDir, 1).first()
 
-    fun decodeVideoFrames(bytes: ByteArray, cacheDir: File, frameCount: Int = 10): List<Bitmap> {
+    fun decodeVideoFrames(bytes: ByteArray, cacheDir: File, frameCount: Int = 8): List<Bitmap> {
         val temp = File.createTempFile("stickly_video", ".webm", cacheDir)
         return try {
             temp.writeBytes(bytes)
@@ -115,21 +139,44 @@ object StickerProcessor {
                 retriever.setDataSource(temp.absolutePath)
                 val durationMs = retriever.extractMetadata(
                     MediaMetadataRetriever.METADATA_KEY_DURATION,
-                )?.toLongOrNull()?.coerceIn(1_000L, 10_000L) ?: 2_000L
-                val count = frameCount.coerceAtLeast(2)
-                (0 until count).mapNotNull { index ->
-                    // Avoid the first decoded frame, which is often blank in WebM stickers.
+                )?.toLongOrNull()?.coerceIn(100L, 10_000L) ?: 1_500L
+                val count = frameCount.coerceAtLeast(1)
+                val frames = (0 until count).mapNotNull { index ->
+                    // Avoid the very start/end which can be blank in WebM stickers.
                     val timeUs = (durationMs * 1_000L) * (index + 1) / (count + 1)
                     val frame = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
+                        ?: retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                         ?: retriever.frameAtTime
                     when {
                         frame == null -> null
-                        frame.config == Bitmap.Config.HARDWARE ->
-                            fitToSticker(frame.copy(Bitmap.Config.ARGB_8888, false))
-
-                        else -> fitToSticker(frame)
+                        else -> {
+                            // Always copy through a fresh ARGB_8888 bitmap to eliminate decoder stride quirks.
+                            val safe = if (frame.config != Bitmap.Config.ARGB_8888) {
+                                frame.copy(Bitmap.Config.ARGB_8888, false)
+                            } else {
+                                frame
+                            }
+                            val fitted = fitToSticker(safe)
+                            if (safe !== frame) safe.recycle()
+                            if (looksGreenCorrupted(fitted)) {
+                                fitted.recycle()
+                                null
+                            } else {
+                                fitted
+                            }
+                        }
                     }
-                }.ifEmpty { throw IllegalArgumentException("No frame in video sticker") }
+                }
+                when {
+                    frames.isEmpty() -> throw IllegalArgumentException("No frame in video sticker")
+                    frames.size == 1 && count > 1 -> {
+                        val first = frames.first()
+                        val second = Bitmap.createBitmap(STICKER_SIZE, STICKER_SIZE, Bitmap.Config.ARGB_8888)
+                        Canvas(second).drawBitmap(first, 1f, 0f, null)
+                        listOf(first, second)
+                    }
+                    else -> frames
+                }
             } finally {
                 retriever.release()
             }
@@ -175,45 +222,84 @@ object StickerProcessor {
     fun fitToSticker(source: Bitmap): Bitmap = fitInto(source, STICKER_SIZE)
 
     fun encodeWhatsAppSticker(bitmap: Bitmap): ByteArray? {
-        for (scale in floatArrayOf(1f, 0.88f, 0.74f, 0.6f)) {
-            val canvasBitmap = if (scale == 1f) bitmap else fitInto(
+        val scales = floatArrayOf(1f, 0.85f, 0.72f, 0.58f, 0.45f)
+        for (scale in scales) {
+            val canvasBitmap = if (scale == 1f) {
+                ensureStickerBitmap(bitmap)
+            } else {
+                fitInto(
+                    bitmap.scale(
+                        (STICKER_SIZE * scale).toInt().coerceAtLeast(1),
+                        (STICKER_SIZE * scale).toInt().coerceAtLeast(1),
+                        true,
+                    ),
+                    STICKER_SIZE,
+                )
+            }
+
+            val qualities = if (scale == 1f) {
+                intArrayOf(90, 75, 60, 45, 30)
+            } else {
+                intArrayOf(75, 55, 35)
+            }
+
+            val checkAlpha = hasTransparentCorner(canvasBitmap)
+            for (quality in qualities) {
+                val bytes = compress(canvasBitmap, lossy = true, quality = quality)
+                if (bytes.size <= MAX_STICKER_BYTES && (!checkAlpha || preservesAlpha(canvasBitmap, bytes))) {
+                    return bytes
+                }
+            }
+
+            // Try lossless only at full scale if lossy wasn't crisp enough or alpha failed.
+            if (scale == 1f) {
+                val bytes = compress(canvasBitmap, lossy = false, quality = 50)
+                if (bytes.size <= MAX_STICKER_BYTES && (!checkAlpha || preservesAlpha(canvasBitmap, bytes))) {
+                    return bytes
+                }
+            }
+        }
+
+        // Last-resort valid WebP so a real sticker is never replaced with an emoji.
+        for (scale in floatArrayOf(0.55f, 0.4f)) {
+            val small = fitInto(
                 bitmap.scale(
                     (STICKER_SIZE * scale).toInt().coerceAtLeast(1),
                     (STICKER_SIZE * scale).toInt().coerceAtLeast(1),
-                    false,
+                    true,
                 ),
                 STICKER_SIZE,
             )
-
-            val qualities = if (scale == 1f) {
-                intArrayOf(95, 90, 85, 80, 75, 70, 65, 60, 55, 50, 45, 40)
-            } else {
-                intArrayOf(85, 70, 55)
-            }
-
-            for (quality in qualities) {
-                val bytes = compress(canvasBitmap, lossy = true, quality = quality)
-                if (bytes.size <= MAX_STICKER_BYTES && preservesAlpha(canvasBitmap, bytes)) return bytes
-            }
-
-            // Lossless keeps crisp edges for line-art stickers; effort trades size for speed.
-            for (effort in intArrayOf(100, 80, 60, 40, 20, 0)) {
-                val bytes = compress(canvasBitmap, lossy = false, quality = effort)
-                if (bytes.size <= MAX_STICKER_BYTES && preservesAlpha(canvasBitmap, bytes)) return bytes
-            }
+            val bytes = compress(small, lossy = true, quality = 25)
+            if (bytes.size <= MAX_STICKER_BYTES) return bytes
         }
         return null
     }
 
-    fun encodeAnimatedTgs(context: Context, bytes: ByteArray, output: File): ByteArray? =
-        encodeAnimatedWebP(context, decodeTgsFrames(bytes), output)
+    fun encodeAnimatedTgs(context: Context, bytes: ByteArray, output: File): ByteArray? {
+        val frames = decodeTgsFrames(bytes)
+        return if (frames.size >= 2) {
+            encodeAnimatedWebP(context, frames, output)
+                ?: encodeAnimatedStatic(context, frames.first(), output)
+        } else {
+            encodeAnimatedStatic(context, frames.first(), output)
+        }
+    }
 
     fun encodeAnimatedVideo(
         context: Context,
         bytes: ByteArray,
         cacheDir: File,
         output: File,
-    ): ByteArray? = encodeAnimatedWebP(context, decodeVideoFrames(bytes, cacheDir), output)
+    ): ByteArray? {
+        val frames = decodeVideoFrames(bytes, cacheDir)
+        return if (frames.size >= 2) {
+            encodeAnimatedWebP(context, frames, output)
+                ?: encodeAnimatedStatic(context, frames.first(), output)
+        } else {
+            encodeAnimatedStatic(context, frames.first(), output)
+        }
+    }
 
     /**
      * Static stickers in an animated pack get two frames. Shifting the artwork
@@ -221,7 +307,7 @@ object StickerProcessor {
      * collapse the animation into a single frame that WhatsApp rejects.
      */
     fun encodeAnimatedStatic(context: Context, bitmap: Bitmap, output: File): ByteArray? {
-        val first = fitToSticker(bitmap)
+        val first = ensureStickerBitmap(bitmap)
         val second = Bitmap.createBitmap(STICKER_SIZE, STICKER_SIZE, Bitmap.Config.ARGB_8888)
         Canvas(second).drawBitmap(first, 1f, 0f, null)
         return encodeAnimatedWebP(context, listOf(first, second), output)
@@ -237,17 +323,36 @@ object StickerProcessor {
         frames: List<Bitmap>,
         output: File,
     ): ByteArray? {
-        val fitted = frames.map(::fitToSticker)
+        val fitted = frames.map(::ensureStickerBitmap)
         if (fitted.size < 2) return null
 
-        for ((quality, keepEvery) in arrayOf(70f to 1, 55f to 1, 45f to 2, 35f to 3)) {
-            val selected = if (keepEvery == 1) {
+        // Try lossless first (bit-exact, zero green/black YUV macroblock artifacts),
+        // then clean lossy passes with lossless alpha plane (alphaQuality = 100).
+        data class Pass(val lossless: Boolean, val quality: Float, val keepEvery: Int, val scale: Float)
+
+        val attempts = listOf(
+            Pass(lossless = true, quality = 40f, keepEvery = 1, scale = 1f),
+            Pass(lossless = false, quality = 80f, keepEvery = 1, scale = 1f),
+            Pass(lossless = false, quality = 65f, keepEvery = 1, scale = 1f),
+            Pass(lossless = false, quality = 55f, keepEvery = 2, scale = 1f),
+            Pass(lossless = false, quality = 50f, keepEvery = 2, scale = 0.85f),
+            Pass(lossless = false, quality = 45f, keepEvery = 3, scale = 0.72f),
+        )
+
+        for (pass in attempts) {
+            val rawSelected = if (pass.keepEvery == 1) {
                 fitted
             } else {
-                fitted.filterIndexed { index, _ -> index % keepEvery == 0 }
+                fitted.filterIndexed { i, _ -> i % pass.keepEvery == 0 }
                     .takeIf { it.size >= 2 } ?: fitted.take(2)
             }
-            val frameMs = FRAME_MS
+            val selected = if (pass.scale == 1f) {
+                rawSelected
+            } else {
+                val target = (STICKER_SIZE * pass.scale).toInt().coerceAtLeast(1)
+                rawSelected.map { frame -> fitInto(frame.scale(target, target, true), STICKER_SIZE) }
+            }
+            val frameMs = (850L / selected.size).coerceIn(FRAME_MS, 160L)
 
             val encoder = try {
                 WebPAnimEncoder(
@@ -255,29 +360,33 @@ object StickerProcessor {
                     width = STICKER_SIZE,
                     height = STICKER_SIZE,
                     options = WebPAnimEncoderOptions(
-                        // Keyframes and minimizeSize slow encoding and inflate files.
+                        // Periodic keyframes prevent inter-frame delta drift/artifacts.
                         minimizeSize = false,
-                        kmax = 0,
+                        kmax = 9,
                         allowMixed = false,
                         animParams = WebPMuxAnimParams(backgroundColor = 0, loopCount = 0),
                     ),
                 ).configure(
                     config = WebPConfig(
-                        lossless = WebPConfig.COMPRESSION_LOSSY,
-                        quality = quality,
-                        method = 4,
-                        alphaQuality = 90,
-                        alphaFiltering = WebPConfig.ALPHA_FILTERING_FAST,
+                        lossless = if (pass.lossless) {
+                            WebPConfig.COMPRESSION_LOSSLESS
+                        } else {
+                            WebPConfig.COMPRESSION_LOSSY
+                        },
+                        quality = pass.quality,
+                        method = if (pass.lossless) 2 else 3,
+                        alphaQuality = 100,
+                        alphaFiltering = WebPConfig.ALPHA_FILTERING_NONE,
                     ),
-                    preset = WebPPreset.WEBP_PRESET_DRAWING,
+                    preset = WebPPreset.WEBP_PRESET_DEFAULT,
                 )
             } catch (e: Exception) {
                 return null
             }
 
             try {
-                selected.forEachIndexed { index, frame ->
-                    encoder.addFrame((index * frameMs), frame)
+                selected.forEachIndexed { frameIndex, frame ->
+                    encoder.addFrame((frameIndex * frameMs), frame)
                 }
                 if (output.exists()) output.delete()
                 encoder.assemble(selected.size * frameMs, Uri.fromFile(output))
@@ -294,6 +403,48 @@ object StickerProcessor {
             ) return bytes
         }
         return null
+    }
+
+    private fun ensureStickerBitmap(source: Bitmap): Bitmap {
+        val clean = if (source.width == STICKER_SIZE &&
+            source.height == STICKER_SIZE &&
+            source.config == Bitmap.Config.ARGB_8888 &&
+            source.isPremultiplied &&
+            source.isMutable
+        ) {
+            source
+        } else {
+            fitInto(source, STICKER_SIZE)
+        }
+        return clean
+    }
+
+    /**
+     * Detects severe hardware VP9/WebM decode glitches (large blocks of pure saturated
+     * green pixels) so a corrupted frame is discarded instead of baked into the sticker.
+     */
+    private fun looksGreenCorrupted(bitmap: Bitmap): Boolean {
+        val step = 16
+        var sampled = 0
+        var greenGlitch = 0
+        var y = 0
+        while (y < bitmap.height) {
+            var x = 0
+            while (x < bitmap.width) {
+                val p = bitmap.getPixel(x, y)
+                val a = p ushr 24
+                if (a > 128) {
+                    val r = (p shr 16) and 0xFF
+                    val g = (p shr 8) and 0xFF
+                    val b = p and 0xFF
+                    if (g > 180 && r < 40 && b < 40) greenGlitch++
+                    sampled++
+                }
+                x += step
+            }
+            y += step
+        }
+        return sampled > 20 && greenGlitch.toFloat() / sampled > 0.35f
     }
 
     /** Fast structural check used by the encoder. */
@@ -397,6 +548,18 @@ object StickerProcessor {
         return stream.toByteArray()
     }
 
+    private fun hasTransparentCorner(source: Bitmap): Boolean {
+        val corners = arrayOf(
+            0 to 0,
+            source.width - 1 to 0,
+            0 to source.height - 1,
+            source.width - 1 to source.height - 1,
+        )
+        return corners.any { (x, y) ->
+            (source.getPixel(x, y) ushr 24) <= 8
+        }
+    }
+
     private fun preservesAlpha(source: Bitmap, encoded: ByteArray): Boolean {
         val corners = arrayOf(
             0 to 0,
@@ -404,17 +567,12 @@ object StickerProcessor {
             0 to source.height - 1,
             source.width - 1 to source.height - 1,
         )
-        val sourceHasTransparentCorner = corners.any { (x, y) ->
-            (source.getPixel(x, y) and 0xFF000000.toInt()) == 0
-        }
-        if (!sourceHasTransparentCorner) return true
-
         return try {
             val decoded = decodeStatic(encoded)
             corners.any { (x, y) ->
                 val px = x.coerceIn(0, decoded.width - 1)
                 val py = y.coerceIn(0, decoded.height - 1)
-                (decoded.getPixel(px, py) and 0xFF000000.toInt()) == 0
+                (decoded.getPixel(px, py) ushr 24) <= 8
             }
         } catch (e: Exception) {
             false

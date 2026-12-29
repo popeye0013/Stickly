@@ -5,12 +5,15 @@ import com.google.gson.Gson
 import com.google.gson.annotations.SerializedName
 import com.google.gson.reflect.TypeToken
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 
-class TelegramException(message: String) : Exception(message)
+class TelegramException(message: String, val httpCode: Int? = null) : Exception(message)
 
 data class TelegramStickerSet(
     @SerializedName("name") val name: String? = null,
@@ -46,6 +49,12 @@ object TelegramClient {
 
     private val gson = Gson()
     private val http = OkHttpClient.Builder()
+        .dispatcher(
+            Dispatcher().apply {
+                maxRequests = 32
+                maxRequestsPerHost = 12
+            },
+        )
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .callTimeout(90, TimeUnit.SECONDS)
@@ -93,12 +102,16 @@ object TelegramClient {
         TelegramFile::class.java,
     ).filePath
 
-    suspend fun downloadFile(token: String, filePath: String): ByteArray = withContext(Dispatchers.IO) {
-        val url = "$FILE_API/bot$token/${filePath.trimStart('/')}"
-        val response = http.newCall(Request.Builder().url(url).build()).execute()
-        response.use { resp ->
-            if (!resp.isSuccessful) throw TelegramException("Download failed (HTTP ${resp.code})")
-            resp.body?.bytes() ?: throw TelegramException("Download returned no data")
+    suspend fun downloadFile(token: String, filePath: String): ByteArray = withRetry {
+        withContext(Dispatchers.IO) {
+            val url = "$FILE_API/bot$token/${filePath.trimStart('/')}"
+            val response = http.newCall(Request.Builder().url(url).build()).execute()
+            response.use { resp ->
+                if (!resp.isSuccessful) {
+                    throw TelegramException("Download failed (HTTP ${resp.code})", resp.code)
+                }
+                resp.body?.bytes() ?: throw TelegramException("Download returned no data")
+            }
         }
     }
 
@@ -107,34 +120,55 @@ object TelegramClient {
         method: String,
         params: List<Pair<String, String>>,
         resultClass: Class<T>,
-    ): T = withContext(Dispatchers.IO) {
-        require(token.isNotBlank()) { "Add your Telegram bot token in Settings first." }
+    ): T = withRetry {
+        withContext(Dispatchers.IO) {
+            require(token.isNotBlank()) { "Add your Telegram bot token in Settings first." }
 
-        val base = "$API/bot$token/$method"
-        val url = android.net.Uri.parse(base).buildUpon().apply {
-            params.forEach { (key, value) -> appendQueryParameter(key, value) }
-        }.build().toString()
+            val base = "$API/bot$token/$method"
+            val url = android.net.Uri.parse(base).buildUpon().apply {
+                params.forEach { (key, value) -> appendQueryParameter(key, value) }
+            }.build().toString()
 
-        val response = http.newCall(Request.Builder().url(url).build()).execute()
-        response.use { resp ->
-            val body = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) {
-                throw TelegramException("Telegram HTTP ${resp.code}: ${body.take(200)}")
-            }
+            val response = http.newCall(Request.Builder().url(url).build()).execute()
+            response.use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    throw TelegramException("Telegram HTTP ${resp.code}: ${body.take(200)}", resp.code)
+                }
 
-            // Build the Type with a concrete Class instead of a generic TypeToken<T>,
-            // which Gson rejects because T is only a captured type variable here.
-            val type = TypeToken.getParameterized(Envelope::class.java, resultClass).type
-            val envelope: Envelope<T> = try {
-                gson.fromJson(body, type)
-            } catch (e: Exception) {
-                throw TelegramException("Could not read Telegram's response")
+                // Build the Type with a concrete Class instead of a generic TypeToken<T>,
+                // which Gson rejects because T is only a captured type variable here.
+                val type = TypeToken.getParameterized(Envelope::class.java, resultClass).type
+                val envelope: Envelope<T> = try {
+                    gson.fromJson(body, type)
+                } catch (e: Exception) {
+                    throw TelegramException("Could not read Telegram's response")
+                }
+                val result = envelope.result
+                if (!envelope.ok || result == null) {
+                    throw TelegramException(envelope.description ?: "Telegram rejected the request")
+                }
+                result
             }
-            val result = envelope.result
-            if (!envelope.ok || result == null) {
-                throw TelegramException(envelope.description ?: "Telegram rejected the request")
+        }
+    }
+
+    private suspend fun <T> withRetry(
+        maxAttempts: Int = 3,
+        block: suspend () -> T,
+    ): T {
+        var attempt = 0
+        while (true) {
+            try {
+                return block()
+            } catch (e: TelegramException) {
+                val retryable = e.httpCode == 429 || (e.httpCode != null && e.httpCode >= 500)
+                if (!retryable || ++attempt >= maxAttempts) throw e
+                delay(if (e.httpCode == 429) 1200L * attempt else 450L * attempt)
+            } catch (e: IOException) {
+                if (++attempt >= maxAttempts) throw e
+                delay(450L * attempt)
             }
-            result
         }
     }
 }

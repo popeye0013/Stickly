@@ -1,14 +1,18 @@
 package com.stickly.app.util
 
+import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 
 fun Context.openUrl(url: String): Boolean {
-    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+    if (this !is Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     return try {
         startActivity(intent)
         true
@@ -24,21 +28,39 @@ fun Context.openUpiPayment(
     note: String? = null,
 ): Boolean {
     val uri = Uri.parse("upi://pay").buildUpon()
-        .appendQueryParameter("pa", upiId)
-        .appendQueryParameter("pn", payeeName)
+        .appendQueryParameter("pa", upiId.trim())
+        .appendQueryParameter("pn", payeeName.trim())
         .appendQueryParameter("cu", "INR")
-        .appendQueryParameter("tr", "STK" + System.currentTimeMillis())
-        .appendQueryParameter("mode", "02")
-        .apply { if (!note.isNullOrBlank()) appendQueryParameter("tn", note) }
+        .apply { if (!note.isNullOrBlank()) appendQueryParameter("tn", note.trim()) }
         .build()
 
-    val payIntent = Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    if (packageManager.queryIntentActivities(payIntent, 0).isEmpty()) return false
-    val chooser = Intent.createChooser(payIntent, "Pay with UPI").apply {
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    val payIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+        addCategory(Intent.CATEGORY_DEFAULT)
+        if (this@openUpiPayment !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     }
+
+    // Check resolved apps using the modern API flag, but still attempt launching
+    // the chooser if a device quirk hides activities from queryIntentActivities.
+    val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        packageManager.queryIntentActivities(
+            payIntent,
+            PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong()),
+        )
+    } else {
+        @Suppress("DEPRECATION")
+        packageManager.queryIntentActivities(payIntent, PackageManager.MATCH_DEFAULT_ONLY)
+    }
+
+    val target = if (resolved.isNotEmpty()) {
+        Intent.createChooser(payIntent, "Pay with UPI").apply {
+            if (this@openUpiPayment !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+    } else {
+        payIntent
+    }
+
     return try {
-        startActivity(chooser)
+        startActivity(target)
         true
     } catch (e: Exception) {
         false
