@@ -65,7 +65,6 @@ The token stays on your device and is only sent to `api.telegram.org`.
 - Supports **System, Light, and Dark** themes with optional **Material You** dynamic colors.
 - Includes a step-by-step **Guide** in Settings for creating a Telegram bot token via [@BotFather](https://t.me/BotFather).
 - Persistent in-app hints instead of transient toasts or snackbars.
-- **Support options** including UPI and [Buy me a chai](https://buymeachaii.pages.dev).
 
 ## How it works
 
